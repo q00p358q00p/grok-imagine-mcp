@@ -11,97 +11,136 @@ import * as dotenv from "dotenv";
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
+import * as crypto from "crypto";
 
 dotenv.config();
 
 const XAI_BASE_URL = process.env.XAI_BASE_URL || "https://api.x.ai/v1";
+const AUTH_ISSUER = "https://auth.x.ai";
+const CLIENT_ID = "b1a00492-073a-47ea-816f-4c329264a828";
+const SCOPE = "openid profile email offline_access grok-cli:access api:access";
+const REDIRECT_URI = "http://127.0.0.1:56121/callback";
+const TOKEN_DIR = path.join(os.homedir(), ".config", "grok-oauth-mcp");
+const TOKEN_PATH = path.join(TOKEN_DIR, "tokens.json");
+
 const DEFAULT_VIDEO_MODEL = process.env.DEFAULT_VIDEO_MODEL || "grok-imagine-video";
 const DEFAULT_IMAGE_MODEL = process.env.DEFAULT_IMAGE_MODEL || "grok-imagine-image";
 
-// Token resolution: prefer SuperGrok OAuth token, fall back to API key
-function getAccessToken(): string {
-  // 1. Try SuperGrok OAuth token locations (compatible with grok-oauth-mcp and similar)
-  const possiblePaths = [
-    path.join(os.homedir(), ".config", "grok-oauth-mcp", "tokens.json"),
+// Ensure token directory exists
+if (!fs.existsSync(TOKEN_DIR)) {
+  fs.mkdirSync(TOKEN_DIR, { recursive: true, mode: 0o700 });
+}
+
+// PKCE helpers
+function generateCodeVerifier(): string {
+  return crypto.randomBytes(48).toString("base64url");
+}
+
+function generateCodeChallenge(verifier: string): string {
+  return crypto.createHash("sha256").update(verifier).digest("base64url");
+}
+
+function generateState(): string {
+  return crypto.randomBytes(16).toString("hex");
+}
+
+// Token management
+function loadTokens(): any | null {
+  if (fs.existsSync(TOKEN_PATH)) {
+    try {
+      return JSON.parse(fs.readFileSync(TOKEN_PATH, "utf-8"));
+    } catch {}
+  }
+  // Fallbacks
+  const fallbacks = [
     path.join(os.homedir(), ".grok", "auth.json"),
     path.join(os.homedir(), ".config", "grok-oauth-proxy", "auth.json"),
   ];
-
-  for (const p of possiblePaths) {
+  for (const p of fallbacks) {
     if (fs.existsSync(p)) {
       try {
         const data = JSON.parse(fs.readFileSync(p, "utf-8"));
-        if (data.access_token || data.accessToken) {
-          return data.access_token || data.accessToken;
-        }
+        if (data.access_token || data.accessToken) return data;
       } catch {}
     }
   }
+  return null;
+}
 
-  // 2. Fallback to XAI_API_KEY (pay-per-use)
-  if (process.env.XAI_API_KEY) {
-    return process.env.XAI_API_KEY;
+function saveTokens(tokens: any) {
+  fs.writeFileSync(TOKEN_PATH, JSON.stringify(tokens, null, 2), { mode: 0o600 });
+}
+
+function getAccessToken(): string | null {
+  const tokens = loadTokens();
+  if (tokens?.access_token || tokens?.accessToken) {
+    return tokens.access_token || tokens.accessToken;
   }
-
-  throw new Error(
-    "No authentication found. Please either:\n" +
-    "1. Complete SuperGrok OAuth (recommended \u2013 uses your subscription) and place tokens at ~/.config/grok-oauth-mcp/tokens.json, or\n" +
-    "2. Set XAI_API_KEY environment variable for API credit billing."
-  );
+  return process.env.XAI_API_KEY || null;
 }
 
-let ACCESS_TOKEN: string;
-try {
-  ACCESS_TOKEN = getAccessToken();
-} catch (e: any) {
-  console.error(e.message);
-  process.exit(1);
-}
-
-// Schemas \u2013 Video is primary
+// Schemas
 const GenerateVideoSchema = z.object({
-  prompt: z.string().describe("Detailed text prompt for the video (motion, style, camera, mood)."),
-  image: z.string().optional().describe("Optional starting image URL or base64 data URI for image-to-video."),
-  duration: z.number().int().min(1).max(15).optional().describe("Duration in seconds (1-15). Default 6."),
-  aspect_ratio: z.string().optional().describe("Aspect ratio e.g. 16:9, 9:16, 1:1."),
-  model: z.string().optional().describe("Video model, e.g. grok-imagine-video or grok-imagine-video-1.5."),
-  poll: z.boolean().optional().describe("If true (default), poll until video is ready and return the final URL."),
-});
-
-const GenerateImageSchema = z.object({
-  prompt: z.string().describe("Detailed text prompt for the image."),
-  model: z.string().optional(),
-  n: z.number().int().min(1).max(10).optional(),
+  prompt: z.string().describe("Detailed text prompt for the video."),
+  image: z.string().optional().describe("Optional starting image URL or base64 for image-to-video."),
+  duration: z.number().int().min(1).max(15).optional().describe("Duration in seconds. Default 6."),
   aspect_ratio: z.string().optional(),
-  resolution: z.enum(["1k", "2k"]).optional(),
+  model: z.string().optional(),
+  poll: z.boolean().optional().describe("Poll until complete. Default true."),
 });
 
-const ChatSchema = z.object({
-  message: z.string().describe("Message to send to Grok (optional chat feature)."),
-  model: z.string().optional().describe("Chat model, e.g. grok-4 or grok-3."),
+const StartOAuthSchema = z.object({});
+
+const CompleteOAuthSchema = z.object({
+  code: z.string().optional().describe("Authorization code from the callback."),
+  callback_url: z.string().optional().describe("Full callback URL containing the code (alternative to code)."),
 });
 
-// Tool definitions \u2013 video primary
+const AuthStatusSchema = z.object({});
+
+// Tools
 const TOOLS: Tool[] = [
   {
-    name: "generate_video",
-    description: "Generate a video with Grok Imagine using your SuperGrok subscription (or API key fallback). Supports text-to-video and image-to-video. Automatically polls until ready and returns the video URL. Primary tool for this MCP.",
+    name: "start_oauth_login",
+    description: "Start SuperGrok OAuth login. Returns an auth_url to open in your browser. After login, use complete_oauth_login with the code or callback URL. This uses your SuperGrok subscription.",
+    inputSchema: { type: "object", properties: {}, required: [] },
+  },
+  {
+    name: "complete_oauth_login",
+    description: "Complete the OAuth flow by exchanging the authorization code for tokens. Saves tokens locally so subsequent calls use your SuperGrok subscription.",
     inputSchema: {
       type: "object",
       properties: {
-        prompt: { type: "string", description: "Detailed prompt for the video." },
-        image: { type: "string", description: "Optional starting image (URL or base64)." },
-        duration: { type: "number", description: "Duration in seconds (1-15)." },
-        aspect_ratio: { type: "string", description: "Aspect ratio." },
-        model: { type: "string", description: "Video model." },
-        poll: { type: "boolean", description: "Poll until complete (default true)." },
+        code: { type: "string", description: "The code from the OAuth callback." },
+        callback_url: { type: "string", description: "Alternatively, paste the full callback URL." },
+      },
+      required: [],
+    },
+  },
+  {
+    name: "auth_status",
+    description: "Check current authentication status (SuperGrok OAuth or API key).",
+    inputSchema: { type: "object", properties: {}, required: [] },
+  },
+  {
+    name: "generate_video",
+    description: "Generate a video with Grok Imagine. Primary tool. Uses SuperGrok subscription when OAuth is active. Supports text-to-video and image-to-video. Polls until ready.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        prompt: { type: "string", description: "Prompt for the video." },
+        image: { type: "string", description: "Optional starting image." },
+        duration: { type: "number" },
+        aspect_ratio: { type: "string" },
+        model: { type: "string" },
+        poll: { type: "boolean" },
       },
       required: ["prompt"],
     },
   },
   {
     name: "generate_image",
-    description: "Generate images with Grok Imagine (secondary tool). Uses same auth (SuperGrok OAuth preferred).",
+    description: "Generate images (secondary). Uses same auth.",
     inputSchema: {
       type: "object",
       properties: {
@@ -109,31 +148,24 @@ const TOOLS: Tool[] = [
         model: { type: "string" },
         n: { type: "number" },
         aspect_ratio: { type: "string" },
-        resolution: { type: "string", enum: ["1k", "2k"] },
       },
       required: ["prompt"],
     },
   },
-  {
-    name: "chat",
-    description: "Optional: Send a chat message to Grok (uses SuperGrok subscription when available).",
-    inputSchema: {
-      type: "object",
-      properties: {
-        message: { type: "string", description: "The message to send." },
-        model: { type: "string" },
-      },
-      required: ["message"],
-    },
-  },
 ];
 
-async function xaiRequest(endpoint: string, body: any = null, method: string = "POST") {
-  const url = `${XAI_BASE_URL}${endpoint}`;
+// Pending PKCE state (in-memory for the process)
+let pendingOAuth: { verifier: string; state: string } | null = null;
+
+async function xaiRequest(endpoint: string, body: any = null, method: string = "POST", isAuth = false) {
+  const token = getAccessToken();
+  if (!token && !isAuth) throw new Error("Not authenticated. Run start_oauth_login first.");
+
+  const url = isAuth ? endpoint : `${XAI_BASE_URL}${endpoint}`;
   const headers: Record<string, string> = {
-    Authorization: `Bearer ${ACCESS_TOKEN}`,
     "Content-Type": "application/json",
   };
+  if (token && !isAuth) headers.Authorization = `Bearer ${token}`;
 
   const res = await fetch(url, {
     method,
@@ -143,47 +175,133 @@ async function xaiRequest(endpoint: string, body: any = null, method: string = "
 
   if (!res.ok) {
     const errText = await res.text();
-    throw new Error(`xAI API error ${res.status}: ${errText}`);
+    throw new Error(`API error ${res.status}: ${errText}`);
   }
-
   return res.json();
 }
 
-async function pollVideo(requestId: string, maxAttempts = 90, intervalMs = 4000): Promise<any> {
-  for (let i = 0; i < maxAttempts; i++) {
+async function pollVideo(requestId: string): Promise<any> {
+  for (let i = 0; i < 90; i++) {
     const result = await xaiRequest(`/videos/${requestId}`, null, "GET");
     const status = result.status || result.state;
     if (status === "completed" || status === "succeeded" || result.video_url || result.url || result.data) {
       return result;
     }
     if (status === "failed" || status === "error") {
-      throw new Error(`Video generation failed: ${JSON.stringify(result)}`);
+      throw new Error(`Video failed: ${JSON.stringify(result)}`);
     }
-    await new Promise((r) => setTimeout(r, intervalMs));
+    await new Promise((r) => setTimeout(r, 4000));
   }
-  throw new Error("Video generation timed out after polling.");
+  throw new Error("Video polling timed out.");
 }
 
 const server = new Server(
-  {
-    name: "grok-imagine-mcp",
-    version: "1.1.0",
-  },
-  {
-    capabilities: {
-      tools: {},
-    },
-  }
+  { name: "grok-imagine-mcp", version: "1.2.0" },
+  { capabilities: { tools: {} } }
 );
 
-server.setRequestHandler(ListToolsRequestSchema, async () => ({
-  tools: TOOLS,
-}));
+server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS }));
 
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
   const { name, arguments: args } = request.params;
 
   try {
+    if (name === "start_oauth_login") {
+      const verifier = generateCodeVerifier();
+      const challenge = generateCodeChallenge(verifier);
+      const state = generateState();
+      pendingOAuth = { verifier, state };
+
+      const authUrl = new URL(`${AUTH_ISSUER}/oauth2/authorize`);
+      authUrl.searchParams.set("response_type", "code");
+      authUrl.searchParams.set("client_id", CLIENT_ID);
+      authUrl.searchParams.set("redirect_uri", REDIRECT_URI);
+      authUrl.searchParams.set("scope", SCOPE);
+      authUrl.searchParams.set("code_challenge", challenge);
+      authUrl.searchParams.set("code_challenge_method", "S256");
+      authUrl.searchParams.set("state", state);
+
+      return {
+        content: [{
+          type: "text",
+          text: JSON.stringify({
+            success: true,
+            auth_url: authUrl.toString(),
+            instructions: "Open the auth_url in your browser, log in with your SuperGrok account, then copy the full callback URL (or the code parameter) and call complete_oauth_login.",
+            note: "If the browser does not redirect automatically, look for a code on the page and use that.",
+          }, null, 2),
+        }],
+      };
+    }
+
+    if (name === "complete_oauth_login") {
+      const parsed = CompleteOAuthSchema.parse(args || {});
+      let code = parsed.code;
+      if (!code && parsed.callback_url) {
+        try {
+          const u = new URL(parsed.callback_url);
+          code = u.searchParams.get("code") || undefined;
+        } catch {}
+      }
+      if (!code) throw new Error("Provide either 'code' or 'callback_url'.");
+      if (!pendingOAuth) throw new Error("No pending OAuth. Call start_oauth_login first.");
+
+      const form = new URLSearchParams({
+        grant_type: "authorization_code",
+        code,
+        redirect_uri: REDIRECT_URI,
+        client_id: CLIENT_ID,
+        code_verifier: pendingOAuth.verifier,
+      });
+
+      const tokenRes = await fetch(`${AUTH_ISSUER}/oauth2/token`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: form,
+      });
+
+      if (!tokenRes.ok) {
+        const err = await tokenRes.text();
+        throw new Error(`Token exchange failed: ${err}`);
+      }
+
+      const tokens = await tokenRes.json();
+      saveTokens({
+        access_token: tokens.access_token,
+        refresh_token: tokens.refresh_token,
+        expires_in: tokens.expires_in,
+        obtained_at: Date.now(),
+      });
+      pendingOAuth = null;
+
+      return {
+        content: [{
+          type: "text",
+          text: JSON.stringify({
+            success: true,
+            message: "OAuth complete. Tokens saved. Your SuperGrok subscription will now be used.",
+            has_refresh: !!tokens.refresh_token,
+          }, null, 2),
+        }],
+      };
+    }
+
+    if (name === "auth_status") {
+      const tokens = loadTokens();
+      const hasOAuth = !!(tokens?.access_token || tokens?.accessToken);
+      const hasApiKey = !!process.env.XAI_API_KEY;
+      return {
+        content: [{
+          type: "text",
+          text: JSON.stringify({
+            authenticated: hasOAuth || hasApiKey,
+            mode: hasOAuth ? "supergrok_oauth" : hasApiKey ? "api_key" : "none",
+            token_path: hasOAuth ? TOKEN_PATH : null,
+          }, null, 2),
+        }],
+      };
+    }
+
     if (name === "generate_video") {
       const parsed = GenerateVideoSchema.parse(args);
       const body: any = {
@@ -194,113 +312,58 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       if (parsed.image) body.image = parsed.image;
       if (parsed.aspect_ratio) body.aspect_ratio = parsed.aspect_ratio;
 
-      // Correct endpoint for video
       const start = await xaiRequest("/videos/generations", body);
       const requestId = start.request_id || start.id;
-      if (!requestId) {
-        throw new Error("No request_id returned for video generation.");
-      }
+      if (!requestId) throw new Error("No request_id returned.");
 
       if (parsed.poll !== false) {
         const final = await pollVideo(requestId);
         return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify(
-                {
-                  success: true,
-                  request_id: requestId,
-                  video: final.video_url || final.url || final.data?.[0]?.url || final,
-                  status: "completed",
-                  auth_mode: ACCESS_TOKEN.startsWith("xai-") ? "api_key" : "supergrok_oauth",
-                },
-                null,
-                2
-              ),
-            },
-          ],
+          content: [{
+            type: "text",
+            text: JSON.stringify({
+              success: true,
+              request_id: requestId,
+              video: final.video_url || final.url || final.data?.[0]?.url || final,
+              status: "completed",
+            }, null, 2),
+          }],
         };
       }
-
       return {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify({ success: true, request_id: requestId, status: "started" }, null, 2),
-          },
-        ],
+        content: [{
+          type: "text",
+          text: JSON.stringify({ success: true, request_id: requestId, status: "started" }, null, 2),
+        }],
       };
     }
 
     if (name === "generate_image") {
-      const parsed = GenerateImageSchema.parse(args);
       const body: any = {
-        model: parsed.model || DEFAULT_IMAGE_MODEL,
-        prompt: parsed.prompt,
-        n: parsed.n || 1,
+        model: args?.model || DEFAULT_IMAGE_MODEL,
+        prompt: args?.prompt,
+        n: args?.n || 1,
       };
-      if (parsed.aspect_ratio) body.aspect_ratio = parsed.aspect_ratio;
-      if (parsed.resolution) body.resolution = parsed.resolution;
-
+      if (args?.aspect_ratio) body.aspect_ratio = args.aspect_ratio;
       const result = await xaiRequest("/images/generations", body);
       return {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify(
-              {
-                success: true,
-                images: result.data?.map((d: any) => ({ url: d.url })) || [],
-              },
-              null,
-              2
-            ),
-          },
-        ],
-      };
-    }
-
-    if (name === "chat") {
-      const parsed = ChatSchema.parse(args);
-      const body = {
-        model: parsed.model || "grok-4",
-        messages: [{ role: "user", content: parsed.message }],
-      };
-      const result = await xaiRequest("/chat/completions", body);
-      return {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify(
-              {
-                success: true,
-                reply: result.choices?.[0]?.message?.content || result,
-              },
-              null,
-              2
-            ),
-          },
-        ],
+        content: [{
+          type: "text",
+          text: JSON.stringify({
+            success: true,
+            images: result.data?.map((d: any) => ({ url: d.url })) || [],
+          }, null, 2),
+        }],
       };
     }
 
     throw new Error(`Unknown tool: ${name}`);
   } catch (error: any) {
     return {
-      content: [
-        {
-          type: "text",
-          text: JSON.stringify(
-            {
-              success: false,
-              error: error.message || String(error),
-            },
-            null,
-            2
-          ),
-        },
-      ],
+      content: [{
+        type: "text",
+        text: JSON.stringify({ success: false, error: error.message || String(error) }, null, 2),
+      }],
       isError: true,
     };
   }
@@ -309,10 +372,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 async function main() {
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  console.error("Grok Imagine MCP (SuperGrok OAuth preferred, video-primary) running on stdio");
+  console.error("Grok Imagine MCP v1.2 (with OAuth login) running on stdio");
 }
 
 main().catch((err) => {
-  console.error("Fatal error:", err);
+  console.error("Fatal:", err);
   process.exit(1);
 });
