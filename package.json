@@ -1,0 +1,39 @@
+{
+  "name": "grok-imagine-mcp",
+  "version": "1.0.0",
+  "description": "MCP server for Grok Imagine (latest) - enables Agents (Claude, Grok Bots, Cursor, etc.) to generate, edit images and create videos using xAI's Grok Imagine.",
+  "type": "module",
+  "main": "dist/index.js",
+  "bin": {
+    "grok-imagine-mcp": "dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "dev": "tsx src/index.ts",
+    "prepare": "npm run build"
+  },
+  "keywords": [
+    "mcp",
+    "grok",
+    "imagine",
+    "xai",
+    "image-generation",
+    "video-generation"
+  ],
+  "author": "q00p358q00p",
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.1",
+    "dotenv": "^16.4.7",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
