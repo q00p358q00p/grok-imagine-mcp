@@ -8,107 +8,137 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import * as dotenv from "dotenv";
+import * as fs from "fs";
+import * as path from "path";
+import * as os from "os";
 
 dotenv.config();
 
-const XAI_API_KEY = process.env.XAI_API_KEY;
 const XAI_BASE_URL = process.env.XAI_BASE_URL || "https://api.x.ai/v1";
+const DEFAULT_VIDEO_MODEL = process.env.DEFAULT_VIDEO_MODEL || "grok-imagine-video";
 const DEFAULT_IMAGE_MODEL = process.env.DEFAULT_IMAGE_MODEL || "grok-imagine-image";
 
-if (!XAI_API_KEY) {
-  console.error("Error: XAI_API_KEY environment variable is required.");
+// Token resolution: prefer SuperGrok OAuth token, fall back to API key
+function getAccessToken(): string {
+  // 1. Try SuperGrok OAuth token locations (compatible with grok-oauth-mcp and similar)
+  const possiblePaths = [
+    path.join(os.homedir(), ".config", "grok-oauth-mcp", "tokens.json"),
+    path.join(os.homedir(), ".grok", "auth.json"),
+    path.join(os.homedir(), ".config", "grok-oauth-proxy", "auth.json"),
+  ];
+
+  for (const p of possiblePaths) {
+    if (fs.existsSync(p)) {
+      try {
+        const data = JSON.parse(fs.readFileSync(p, "utf-8"));
+        if (data.access_token || data.accessToken) {
+          return data.access_token || data.accessToken;
+        }
+      } catch {}
+    }
+  }
+
+  // 2. Fallback to XAI_API_KEY (pay-per-use)
+  if (process.env.XAI_API_KEY) {
+    return process.env.XAI_API_KEY;
+  }
+
+  throw new Error(
+    "No authentication found. Please either:\n" +
+    "1. Complete SuperGrok OAuth (recommended \u2013 uses your subscription) and place tokens at ~/.config/grok-oauth-mcp/tokens.json, or\n" +
+    "2. Set XAI_API_KEY environment variable for API credit billing."
+  );
+}
+
+let ACCESS_TOKEN: string;
+try {
+  ACCESS_TOKEN = getAccessToken();
+} catch (e: any) {
+  console.error(e.message);
   process.exit(1);
 }
 
-// Schemas
-const GenerateImageSchema = z.object({
-  prompt: z.string().describe("Detailed text prompt describing the image to generate."),
-  model: z.string().optional().describe("Model name, e.g. grok-imagine-image or grok-imagine-image-2.0. Defaults to configured default."),
-  n: z.number().int().min(1).max(10).optional().describe("Number of images to generate (1-10). Default 1."),
-  aspect_ratio: z.string().optional().describe("Aspect ratio, e.g. '1:1', '16:9', '9:16', '3:2', '2:3'."),
-  resolution: z.enum(["1k", "2k"]).optional().describe("Resolution: 1k or 2k. Default 1k."),
-  quality: z.enum(["low", "medium", "auto"]).optional().describe("Quality level. Default auto."),
+// Schemas \u2013 Video is primary
+const GenerateVideoSchema = z.object({
+  prompt: z.string().describe("Detailed text prompt for the video (motion, style, camera, mood)."),
+  image: z.string().optional().describe("Optional starting image URL or base64 data URI for image-to-video."),
+  duration: z.number().int().min(1).max(15).optional().describe("Duration in seconds (1-15). Default 6."),
+  aspect_ratio: z.string().optional().describe("Aspect ratio e.g. 16:9, 9:16, 1:1."),
+  model: z.string().optional().describe("Video model, e.g. grok-imagine-video or grok-imagine-video-1.5."),
+  poll: z.boolean().optional().describe("If true (default), poll until video is ready and return the final URL."),
 });
 
-const EditImageSchema = z.object({
-  prompt: z.string().describe("Description of the edit or composition to apply."),
-  image: z.string().describe("Source image as public URL or base64 data URI (data:image/...;base64,...)."),
-  reference_images: z.array(z.string()).optional().describe("Additional reference images (URLs or base64), up to 4 more for multi-image editing."),
+const GenerateImageSchema = z.object({
+  prompt: z.string().describe("Detailed text prompt for the image."),
   model: z.string().optional(),
   n: z.number().int().min(1).max(10).optional(),
   aspect_ratio: z.string().optional(),
   resolution: z.enum(["1k", "2k"]).optional(),
 });
 
-const GenerateVideoSchema = z.object({
-  prompt: z.string().describe("Text prompt describing the video motion, style, and content."),
-  image: z.string().optional().describe("Optional starting image (URL or base64) for image-to-video."),
-  duration: z.number().int().min(1).max(15).optional().describe("Duration in seconds. Default 6."),
-  aspect_ratio: z.string().optional(),
-  model: z.string().optional().describe("Video model if specific one is needed."),
+const ChatSchema = z.object({
+  message: z.string().describe("Message to send to Grok (optional chat feature)."),
+  model: z.string().optional().describe("Chat model, e.g. grok-4 or grok-3."),
 });
 
-// Tool definitions
+// Tool definitions \u2013 video primary
 const TOOLS: Tool[] = [
   {
-    name: "generate_image",
-    description: "Generate one or more images using Grok Imagine (latest) from a detailed text prompt. Supports aspect ratio, resolution, quality, and batch generation. Returns temporary image URLs.",
+    name: "generate_video",
+    description: "Generate a video with Grok Imagine using your SuperGrok subscription (or API key fallback). Supports text-to-video and image-to-video. Automatically polls until ready and returns the video URL. Primary tool for this MCP.",
     inputSchema: {
       type: "object",
       properties: {
-        prompt: { type: "string", description: "Detailed text prompt describing the image to generate." },
-        model: { type: "string", description: "Model name (optional). Defaults to grok-imagine-image." },
-        n: { type: "number", description: "Number of images (1-10, default 1)." },
-        aspect_ratio: { type: "string", description: "Aspect ratio e.g. 1:1, 16:9, 9:16." },
-        resolution: { type: "string", enum: ["1k", "2k"], description: "Resolution." },
-        quality: { type: "string", enum: ["low", "medium", "auto"], description: "Quality." },
+        prompt: { type: "string", description: "Detailed prompt for the video." },
+        image: { type: "string", description: "Optional starting image (URL or base64)." },
+        duration: { type: "number", description: "Duration in seconds (1-15)." },
+        aspect_ratio: { type: "string", description: "Aspect ratio." },
+        model: { type: "string", description: "Video model." },
+        poll: { type: "boolean", description: "Poll until complete (default true)." },
       },
       required: ["prompt"],
     },
   },
   {
-    name: "edit_image",
-    description: "Edit or compose images using Grok Imagine. Provide a source image (URL or base64) and a prompt describing the change. Supports multi-reference editing.",
+    name: "generate_image",
+    description: "Generate images with Grok Imagine (secondary tool). Uses same auth (SuperGrok OAuth preferred).",
     inputSchema: {
       type: "object",
       properties: {
-        prompt: { type: "string", description: "Description of the desired edit." },
-        image: { type: "string", description: "Source image URL or base64 data URI." },
-        reference_images: { type: "array", items: { type: "string" }, description: "Optional additional reference images." },
+        prompt: { type: "string" },
         model: { type: "string" },
         n: { type: "number" },
         aspect_ratio: { type: "string" },
         resolution: { type: "string", enum: ["1k", "2k"] },
       },
-      required: ["prompt", "image"],
+      required: ["prompt"],
     },
   },
   {
-    name: "generate_video",
-    description: "Generate a short video using Grok Imagine. Supports text-to-video or image-to-video. The tool polls until the video is ready and returns the URL.",
+    name: "chat",
+    description: "Optional: Send a chat message to Grok (uses SuperGrok subscription when available).",
     inputSchema: {
       type: "object",
       properties: {
-        prompt: { type: "string", description: "Prompt describing the video." },
-        image: { type: "string", description: "Optional starting image URL or base64." },
-        duration: { type: "number", description: "Duration in seconds (1-15)." },
-        aspect_ratio: { type: "string" },
+        message: { type: "string", description: "The message to send." },
         model: { type: "string" },
       },
-      required: ["prompt"],
+      required: ["message"],
     },
   },
 ];
 
-async function xaiRequest(endpoint: string, body: any, method: string = "POST") {
+async function xaiRequest(endpoint: string, body: any = null, method: string = "POST") {
   const url = `${XAI_BASE_URL}${endpoint}`;
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${ACCESS_TOKEN}`,
+    "Content-Type": "application/json",
+  };
+
   const res = await fetch(url, {
     method,
-    headers: {
-      "Authorization": `Bearer ${XAI_API_KEY}`,
-      "Content-Type": "application/json",
-    },
-    body: method !== "GET" ? JSON.stringify(body) : undefined,
+    headers,
+    body: method !== "GET" && body ? JSON.stringify(body) : undefined,
   });
 
   if (!res.ok) {
@@ -119,17 +149,17 @@ async function xaiRequest(endpoint: string, body: any, method: string = "POST") 
   return res.json();
 }
 
-async function pollVideo(requestId: string, maxAttempts = 60, intervalMs = 5000): Promise<any> {
+async function pollVideo(requestId: string, maxAttempts = 90, intervalMs = 4000): Promise<any> {
   for (let i = 0; i < maxAttempts; i++) {
-    // Note: Actual video status endpoint may differ (e.g. /videos/{id}). Adjust based on latest xAI docs if needed.
-    const result = await xaiRequest(`/images/${requestId}`, null, "GET");
-    if (result.status === "completed" || result.data) {
+    const result = await xaiRequest(`/videos/${requestId}`, null, "GET");
+    const status = result.status || result.state;
+    if (status === "completed" || status === "succeeded" || result.video_url || result.url || result.data) {
       return result;
     }
-    if (result.status === "failed") {
+    if (status === "failed" || status === "error") {
       throw new Error(`Video generation failed: ${JSON.stringify(result)}`);
     }
-    await new Promise(r => setTimeout(r, intervalMs));
+    await new Promise((r) => setTimeout(r, intervalMs));
   }
   throw new Error("Video generation timed out after polling.");
 }
@@ -137,7 +167,7 @@ async function pollVideo(requestId: string, maxAttempts = 60, intervalMs = 5000)
 const server = new Server(
   {
     name: "grok-imagine-mcp",
-    version: "1.0.0",
+    version: "1.1.0",
   },
   {
     capabilities: {
@@ -154,6 +184,55 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   const { name, arguments: args } = request.params;
 
   try {
+    if (name === "generate_video") {
+      const parsed = GenerateVideoSchema.parse(args);
+      const body: any = {
+        model: parsed.model || DEFAULT_VIDEO_MODEL,
+        prompt: parsed.prompt,
+        duration: parsed.duration || 6,
+      };
+      if (parsed.image) body.image = parsed.image;
+      if (parsed.aspect_ratio) body.aspect_ratio = parsed.aspect_ratio;
+
+      // Correct endpoint for video
+      const start = await xaiRequest("/videos/generations", body);
+      const requestId = start.request_id || start.id;
+      if (!requestId) {
+        throw new Error("No request_id returned for video generation.");
+      }
+
+      if (parsed.poll !== false) {
+        const final = await pollVideo(requestId);
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                {
+                  success: true,
+                  request_id: requestId,
+                  video: final.video_url || final.url || final.data?.[0]?.url || final,
+                  status: "completed",
+                  auth_mode: ACCESS_TOKEN.startsWith("xai-") ? "api_key" : "supergrok_oauth",
+                },
+                null,
+                2
+              ),
+            },
+          ],
+        };
+      }
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({ success: true, request_id: requestId, status: "started" }, null, 2),
+          },
+        ],
+      };
+    }
+
     if (name === "generate_image") {
       const parsed = GenerateImageSchema.parse(args);
       const body: any = {
@@ -163,73 +242,44 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       };
       if (parsed.aspect_ratio) body.aspect_ratio = parsed.aspect_ratio;
       if (parsed.resolution) body.resolution = parsed.resolution;
-      if (parsed.quality) body.quality = parsed.quality;
 
       const result = await xaiRequest("/images/generations", body);
       return {
         content: [
           {
             type: "text",
-            text: JSON.stringify({
-              success: true,
-              images: result.data?.map((d: any) => ({ url: d.url, revised_prompt: d.revised_prompt })) || [],
-              usage: result.usage,
-            }, null, 2),
+            text: JSON.stringify(
+              {
+                success: true,
+                images: result.data?.map((d: any) => ({ url: d.url })) || [],
+              },
+              null,
+              2
+            ),
           },
         ],
       };
     }
 
-    if (name === "edit_image") {
-      const parsed = EditImageSchema.parse(args);
-      const images = [parsed.image, ...(parsed.reference_images || [])].slice(0, 5);
-      const body: any = {
-        model: parsed.model || DEFAULT_IMAGE_MODEL,
-        prompt: parsed.prompt,
-        image: images,
-        n: parsed.n || 1,
+    if (name === "chat") {
+      const parsed = ChatSchema.parse(args);
+      const body = {
+        model: parsed.model || "grok-4",
+        messages: [{ role: "user", content: parsed.message }],
       };
-
-      const result = await xaiRequest("/images/edits", body);
+      const result = await xaiRequest("/chat/completions", body);
       return {
         content: [
           {
             type: "text",
-            text: JSON.stringify({
-              success: true,
-              images: result.data?.map((d: any) => ({ url: d.url })) || [],
-            }, null, 2),
-          },
-        ],
-      };
-    }
-
-    if (name === "generate_video") {
-      const parsed = GenerateVideoSchema.parse(args);
-      const body: any = {
-        model: parsed.model || "grok-imagine-video",
-        prompt: parsed.prompt,
-        duration: parsed.duration || 6,
-      };
-      if (parsed.image) body.image = parsed.image;
-      if (parsed.aspect_ratio) body.aspect_ratio = parsed.aspect_ratio;
-
-      const start = await xaiRequest("/images/generations", body);
-      const requestId = start.id || start.request_id;
-      if (!requestId) {
-        throw new Error("No request ID returned for video generation.");
-      }
-
-      const final = await pollVideo(requestId);
-      return {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify({
-              success: true,
-              video: final.data?.[0] || final,
-              request_id: requestId,
-            }, null, 2),
+            text: JSON.stringify(
+              {
+                success: true,
+                reply: result.choices?.[0]?.message?.content || result,
+              },
+              null,
+              2
+            ),
           },
         ],
       };
@@ -241,10 +291,14 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       content: [
         {
           type: "text",
-          text: JSON.stringify({
-            success: false,
-            error: error.message || String(error),
-          }, null, 2),
+          text: JSON.stringify(
+            {
+              success: false,
+              error: error.message || String(error),
+            },
+            null,
+            2
+          ),
         },
       ],
       isError: true,
@@ -255,7 +309,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 async function main() {
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  console.error("Grok Imagine MCP server running on stdio");
+  console.error("Grok Imagine MCP (SuperGrok OAuth preferred, video-primary) running on stdio");
 }
 
 main().catch((err) => {
